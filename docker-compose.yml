@@ -24,6 +24,7 @@ services:
       - "1880:1880"
     volumes:
       - nodered-data:/data
+      - ./nodered/settings.js:/data/settings.js:ro
     depends_on:
       orion:
         condition: service_healthy

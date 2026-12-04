@@ -6,31 +6,40 @@ const fs = require('fs');
 const path = require('path');
 
 // Carregar as fontes REST do cenario ativo
+// Carregar as fontes REST de todos os cenários
 function loadRestSources() {
-    const activePath = path.join('/config', 'active-config.json');
+    const scenarios = [
+        'agricultura',
+        'domotica',
+        'industrial'
+    ];
 
-    const activeConfig = JSON.parse(
-        fs.readFileSync(activePath, 'utf8')
-    );
+    const sources = [];
 
-    const scenario = activeConfig.activeScenario;
+    for (const scenario of scenarios) {
+        const scenarioPath = path.join(
+            '/config',
+            `${scenario}.json`
+        );
 
-    if (!['agricultura', 'domotica', 'industrial'].includes(scenario)) {
-        throw new Error('Cenario ativo invalido');
-    }
+        const scenarioConfig = JSON.parse(
+            fs.readFileSync(scenarioPath, 'utf8')
+        );
 
-    const scenarioPath = path.join('/config', `${scenario}.json`);
-
-    const scenarioConfig = JSON.parse(
-        fs.readFileSync(scenarioPath, 'utf8')
-    );
-
-    return (scenarioConfig.data_sources || []).filter(
-        source => source.enabled === true && source.type === 'rest')
-        .map(source => ({
+        const scenarioSources = (
+            scenarioConfig.data_sources || []
+        ).filter(
+            source => source.enabled === true &&
+                      source.type === 'rest'
+        ).map(source => ({
             ...source,
             scenario
         }));
+
+        sources.push(...scenarioSources);
+    }
+
+    return sources;
 }
 
 // Extrair um valor de um JSON através de um caminho como:

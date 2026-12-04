@@ -1,3 +1,4 @@
 {
-  "activeScenario": "agricultura"
+  "activeScenario": "agricultura",
+  "simulationEnabled": true
 }

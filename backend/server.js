@@ -37,7 +37,8 @@ const influxBucket = process.env.INFLUX_BUCKET;
 
 const influxDB = new InfluxDB({
     url: influxUrl,
-    token: influxToken
+    token: influxToken,
+    timeout: 60000
 });
 
 const writeApi = influxDB.getWriteApi(influxOrg, influxBucket, 'ns');
@@ -72,6 +73,9 @@ function loadDashboardConfig() {
         const scenarioConfig = JSON.parse(
             fs.readFileSync(scenarioPath, 'utf8')
         );
+
+        scenarioConfig.simulationEnabled =
+            activeConfig.simulationEnabled ?? true;
 
         return scenarioConfig;
 
@@ -114,8 +118,21 @@ async function saveSensorData(data) {
         .tag('tipo', data.tipo)
         .timestamp(validDate);
 
-    if (typeof data.scenario === 'string' && data.scenario.trim()) {
-        point.tag('scenario', data.scenario);
+    const scenarioDireto =
+    typeof data.scenario === 'string'
+        ? data.scenario.trim()
+        : '';
+
+    const scenarioAnalytics =
+        typeof data.analytics?.scenario === 'string'
+            ? data.analytics.scenario.trim()
+            : '';
+
+    const scenarioNormalizado =
+        scenarioDireto || scenarioAnalytics;
+
+    if (scenarioNormalizado) {
+        point.tag('scenario', scenarioNormalizado);
     }
 
     let fieldCount = 0;
@@ -125,6 +142,7 @@ async function saveSensorData(data) {
             key !== 'sensor_id' &&
             key !== 'tipo' &&
             key !== 'timestamp' &&
+            key !== 'scenario' &&
             key !== 'analytics'
         ) {
             const value = data[key];
@@ -143,6 +161,10 @@ async function saveSensorData(data) {
 
     if (data.analytics && typeof data.analytics === 'object') {
         Object.keys(data.analytics).forEach((key) => {
+            if (key === 'scenario') {
+                return;
+            }
+
             const value = data.analytics[key];
 
             if (typeof value === 'number' && Number.isFinite(value)) {
@@ -284,8 +306,33 @@ app.get('/dashboard-config', (req, res) => {
 });
 
 app.get('/sensor-data', async (req, res) => {
+    const inicioPedido = process.hrtime.bigint();
+    let ultimoMarco = inicioPedido;
+    const tempos = {};
+
+    function medirEtapa(nome) {
+        const agora = process.hrtime.bigint();
+
+        tempos[nome] = Number(agora - ultimoMarco) / 1e6;
+        ultimoMarco = agora;
+    }
     const allowedRanges = ['1h', '5d'];
     const requestedRange = req.query.range || '1h';
+
+    const requestedScenario = req.query.scenario;
+    const allowedScenarios = ['agricultura', 'domotica', 'industrial'];
+
+    if (
+        requestedScenario !== undefined &&
+        (
+            typeof requestedScenario !== 'string' ||
+            !allowedScenarios.includes(requestedScenario)
+        )
+    ) {
+        return res.status(400).json({
+            error: 'Cenário inválido'
+        });
+    }
 
     if (typeof requestedRange !== 'string' ||
         !allowedRanges.includes(requestedRange)) {
@@ -294,15 +341,115 @@ app.get('/sensor-data', async (req, res) => {
         });
     }
 
+    let restSensorIds = new Set();
+
+    if (requestedScenario) {
+        try {
+            const scenarioPath = path.join(
+                '/config',
+                `${requestedScenario}.json`
+            );
+
+            const scenarioConfig = JSON.parse(
+                fs.readFileSync(scenarioPath, 'utf8')
+            );
+
+            restSensorIds = new Set(
+                (scenarioConfig.data_sources || [])
+                    .filter(source => source.type === 'rest' && source.enabled)
+                    .map(source => source.sensor_id)
+                    .filter(Boolean)
+            );
+        } catch (error) {
+            console.error('Erro ao carregar configuração:', error.message);
+
+            return res.status(500).json({
+                error: 'Erro ao carregar configuração do cenário'
+            });
+        }
+    }
+
+    let scenarioFilter = '';
+
+    if (requestedScenario) {
+        const scenarioValue = JSON.stringify(requestedScenario);
+
+        scenarioFilter = `
+            |> filter(fn: (r) =>
+                (not exists r.scenario)
+                or
+                (r.scenario == "")
+                or
+                (r.scenario == ${scenarioValue})
+            )
+        `;
+    }
+
+    let postPivotFilter = '';
+
+    if (requestedScenario) {
+        const scenarioValue = JSON.stringify(requestedScenario);
+
+        const restConditions = [...restSensorIds].map(id => {
+            const idValue = JSON.stringify(id)
+                .replace(/\$\{/g, '\\${');
+
+            return `r.sensor_id == ${idValue}`;
+        });
+
+        const restFilter = restConditions.length > 0
+            ? `(r.tipo == "rest" and (${restConditions.join(' or ')}))`
+            : 'false';
+
+        postPivotFilter = `
+            |> filter(fn: (r) =>
+                if exists r.scenario then
+                    if r.scenario != "" then
+                        r.scenario == ${scenarioValue}
+                    else
+                        r.tipo == ${scenarioValue} or ${restFilter}
+                else
+                    r.tipo == ${scenarioValue} or ${restFilter}
+            )
+        `;
+    }
+
     const fluxQuery = `
         from(bucket: "${influxBucket}")
         |> range(start: -${requestedRange})
         |> filter(fn: (r) => r._measurement == "sensor_readings")
+        ${scenarioFilter}
+        |> map(fn: (r) => ({
+            r with
+            _field: if r._field == "scenario"
+                then "__legacy_scenario"
+                else r._field
+        }))
         |> pivot(rowKey:["_time", "sensor_id", "tipo"], columnKey: ["_field"], valueColumn: "_value")
+        |> map(fn: (r) => ({
+            r with
+            scenario: if exists r.scenario then
+                if r.scenario != "" then
+                    r.scenario
+                else if exists r.__legacy_scenario then
+                    r.__legacy_scenario
+                else
+                    ""
+            else if exists r.__legacy_scenario then
+                r.__legacy_scenario
+            else
+                ""
+        }))
+        |> drop(fn: (column) => column == "__legacy_scenario")
+        ${postPivotFilter}
     `;
 
     try {
+        medirEtapa('preparacao_pedido');
+
         const rows = await queryApi.collectRows(fluxQuery);
+
+        medirEtapa('consulta_influxdb');
 
         const results = rows.map((row) => {
             const {
@@ -315,14 +462,18 @@ app.get('/sensor-data', async (req, res) => {
                 ...metricas
             } = row;
 
-            return {
-                time: _time,
-                ...metricas
-            };
+            metricas.time = _time;
+
+            return metricas;
         });
 
+        medirEtapa('transformacao_registos');
         // Identificar métricas acumuladas nos cenários configurados
-        const metricasAcumuladas = new Set();
+        const metricasAcumuladas = new Map();
+
+        function chaveSensor(cenario, sensorId) {
+            return JSON.stringify([cenario, sensorId]);
+        }
 
         for (const cenario of ['agricultura', 'domotica', 'industrial']) {
             const ficheiro = path.join('/config', `${cenario}.json`);
@@ -339,30 +490,67 @@ app.get('/sensor-data', async (req, res) => {
                 for (const sensor of zona.sensors || []) {
                     for (const metrica of sensor.metrics || []) {
                         if (metrica.measurement_type === 'acumulado') {
-                            metricasAcumuladas.add(metrica.field);
+                            const chave = chaveSensor(cenario, sensor.id);
+
+                            if (!metricasAcumuladas.has(chave)) {
+                                metricasAcumuladas.set(chave, new Set());
+                            }
+
+                            metricasAcumuladas.get(chave).add(metrica.field);
                         }
                     }
                 }
             }
         }
 
+        medirEtapa('leitura_configuracoes');
         // Ordenar cronologicamente para calcular diferenças
+        const temposRegistos = new Map();
+
+        for (const registo of results) {
+            if (!temposRegistos.has(registo.time)) {
+                temposRegistos.set(
+                    registo.time,
+                    Date.parse(registo.time)
+                );
+            }
+        }
+
         results.sort((a, b) =>
-            new Date(a.time) - new Date(b.time)
+            temposRegistos.get(a.time) -
+            temposRegistos.get(b.time)
         );
 
+        temposRegistos.clear();
+
+        medirEtapa('ordenacao_cronologica');
         // Última leitura de cada métrica por sensor
         const anteriores = new Map();
 
         for (const registo of results) {
-            for (const campo of metricasAcumuladas) {
+            const cenario = registo.scenario || registo.tipo;
+
+            const campos = metricasAcumuladas.get(
+                chaveSensor(cenario, registo.sensor_id)
+            );
+
+            if (!campos) {
+                continue;
+            }
+
+            for (const campo of campos) {
                 const valor = registo[campo];
 
                 if (typeof valor !== 'number') {
                     continue;
                 }
 
-                const chave = `${registo.sensor_id}:${campo}`;
+                const chave = JSON.stringify([
+                    cenario,
+                    registo.sensor_id,
+                    campo
+                ]);
+
                 const anterior = anteriores.get(chave);
 
                 if (anterior !== undefined) {
@@ -380,35 +568,33 @@ app.get('/sensor-data', async (req, res) => {
             }
         }
 
-        const requestedScenario = req.query.scenario;
+        medirEtapa('calculo_incrementos');
+
+        function responderComMedicao(dados) {
+            medirEtapa('filtragem_final');
+
+            const resposta = res.json(dados);
+
+            medirEtapa('preparacao_resposta');
+
+            const totalMs =
+                Number(process.hrtime.bigint() - inicioPedido) / 1e6;
+
+            console.log('[PERF] sensor-data', JSON.stringify({
+                cenario: requestedScenario || 'todos',
+                intervalo: requestedRange,
+                registos_influxdb: rows.length,
+                registos_devolvidos: dados.length,
+                tempos_ms: tempos,
+                total_ms: totalMs
+            }));
+
+            return resposta;
+        }
 
         if (!requestedScenario) {
-            return res.json(results);
+            return responderComMedicao(results);
         }
-
-        const allowedScenarios = ['agricultura', 'domotica', 'industrial'];
-
-        if (
-            typeof requestedScenario !== 'string' ||
-            !allowedScenarios.includes(requestedScenario)
-        ) {
-            return res.status(400).json({
-                error: 'Cenário inválido'
-            });
-        }
-
-        // Sensores REST associados ao cenário através da configuração.
-        const scenarioPath = path.join('/config', `${requestedScenario}.json`);
-        const scenarioConfig = JSON.parse(
-            fs.readFileSync(scenarioPath, 'utf8')
-        );
-
-        const restSensorIds = new Set(
-            (scenarioConfig.data_sources || [])
-                .filter(source => source.type === 'rest' && source.enabled)
-                .map(source => source.sensor_id)
-                .filter(Boolean)
-        );
 
         const filteredResults = results.filter(registo => {
             // Se a leitura declara o cenário, essa identificação prevalece.
@@ -426,7 +612,7 @@ app.get('/sensor-data', async (req, res) => {
                 restSensorIds.has(registo.sensor_id);
         });
 
-        return res.json(filteredResults);
+        return responderComMedicao(filteredResults);
     } catch (error) {
         console.error(error);
 

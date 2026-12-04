@@ -5,7 +5,7 @@ from flask import Flask, jsonify, request
 from influxdb_client import InfluxDBClient
 from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LinearRegression
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from generic_analysis import (
     load_scenario,
     find_metric,
@@ -31,37 +31,104 @@ SENSOR_MAP = {
 }
 
 
-def get_sensor_data(sensor_id, metric, window_size=20):
-    client = InfluxDBClient(
+def get_sensor_data(sensor_id, metric, window_size=20, scenario=None):
+    def query_readings(client, period):
+        scenario_filter = ""
+        metric_filter = '''
+          |> filter(fn: (r) => r._field == requestedMetric)
+        '''
+
+        if scenario is not None:
+            metric_filter = '''
+              |> filter(fn: (r) =>
+                  r._field == requestedMetric or
+                  r._field == "scenario"
+              )
+              |> map(fn: (r) => ({
+                  r with
+                  _field: if r._field == "scenario"
+                      then "__legacy_scenario"
+                      else "__analysis_value"
+              }))
+              |> pivot(
+                  rowKey: ["_time", "sensor_id", "tipo"],
+                  columnKey: ["_field"],
+                  valueColumn: "_value"
+              )
+              |> filter(fn: (r) => exists r.__analysis_value)
+              |> map(fn: (r) => ({
+                  r with
+                  _value: r.__analysis_value
+              }))
+            '''
+
+            scenario_filter = '''
+              |> filter(fn: (r) =>
+                  if exists r.scenario and r.scenario != "" then
+                      r.scenario == requestedScenario
+                  else if exists r.__legacy_scenario then
+                      if r.__legacy_scenario != "" then
+                          r.__legacy_scenario == requestedScenario
+                      else
+                          r.tipo == requestedScenario
+                  else
+                      r.tipo == requestedScenario
+              )
+            '''
+
+        query = f'''
+        from(bucket: bucketName)
+          |> range(start: {period})
+          |> filter(fn: (r) =>
+              r._measurement == "sensor_readings"
+          )
+          |> filter(fn: (r) => r.sensor_id == requestedSensor)
+          {metric_filter}
+          {scenario_filter}
+          |> sort(columns: ["_time"])
+          |> tail(n: {int(window_size)})
+        '''
+
+        params = {
+            "bucketName": INFLUX_BUCKET,
+            "requestedSensor": sensor_id,
+            "requestedMetric": metric
+        }
+
+        if scenario is not None:
+            params["requestedScenario"] = scenario
+
+        tables = client.query_api().query(
+            query=query,
+            params=params
+        )
+
+        values = []
+
+        for table in tables:
+            for record in table.records:
+                values.append({
+                    "time": record.get_time().isoformat(),
+                    "value": float(record.get_value())
+                })
+
+        values.sort(key=lambda item: item["time"])
+
+        return values[-window_size:]
+
+    with InfluxDBClient(
         url=INFLUX_URL,
         token=INFLUX_TOKEN,
-        org=INFLUX_ORG
-    )
+        org=INFLUX_ORG,
+        timeout=60000
+    ) as client:
 
-    query = f'''
-    from(bucket: "{INFLUX_BUCKET}")
-      |> range(start: -1h)
-      |> filter(fn: (r) => r._measurement == "sensor_readings")
-      |> filter(fn: (r) => r.sensor_id == "{sensor_id}")
-      |> filter(fn: (r) => r._field == "{metric}")
-      |> tail(n: {window_size})
-    '''
+        values = query_readings(client, "-1h")
 
-    tables = client.query_api().query(query)
+        if len(values) < window_size:
+            values = query_readings(client, "-5d")
 
-    values = []
-
-    for table in tables:
-        for record in table.records:
-            values.append({
-                "time": record.get_time().isoformat(),
-                "value": float(record.get_value())
-            })
-
-    client.close()
-
-    return values
-
+        return values
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -379,7 +446,10 @@ def generic_analysis():
                 "message": "A análise está desativada para esta métrica."
             }), 200
 
-        window_size = int(analysis_config.get("window_size", 20))
+        default_window = 10 if metric["data_type"] == "boolean" else 20
+        window_size = int(
+            analysis_config.get("window_size", default_window)
+        )
 
         if not 5 <= window_size <= 1000:
             raise ValueError("window_size deve estar entre 5 e 1000")
@@ -387,13 +457,39 @@ def generic_analysis():
         readings = get_sensor_data(
             sensor_id,
             metric_name,
-            window_size=window_size
+            window_size=window_size,
+            scenario=scenario_config["scenario"]["id"]
         )
 
         readings = sorted(readings, key=lambda item: item["time"])
 
+        # Informação temporal das leituras utilizadas
+        first_reading_time = readings[0]["time"] if readings else None
+        last_reading_time = readings[-1]["time"] if readings else None
+
+        last_reading_age = None
+
+        if last_reading_time is not None:
+            last_timestamp = datetime.fromisoformat(
+                last_reading_time.replace("Z", "+00:00")
+            )
+
+            last_reading_age = round(
+                (datetime.now(timezone.utc) - last_timestamp)
+                .total_seconds(), 2
+            )
+
+        temporal_info = {
+            "first_reading_time": first_reading_time,
+            "last_reading_time": last_reading_time,
+            "last_reading_age_seconds": last_reading_age,
+            "requested_window": window_size,
+            "available_readings": len(readings),
+            "complete_window": len(readings) >= window_size
+        }
+
         if metric["data_type"] == "boolean":
-            boolean_window = 10
+            boolean_window = window_size
 
             if len(readings) < boolean_window:
                 return jsonify({
@@ -402,7 +498,8 @@ def generic_analysis():
                     "metric": metric_name,
                     "status": "dados_insuficientes",
                     "count": len(readings),
-                    "required_count": boolean_window
+                    "required_count": boolean_window,
+                    "temporal_info": temporal_info
                 }), 200
 
             result = analyze_boolean(
@@ -418,15 +515,18 @@ def generic_analysis():
                 "label": metric["label"],
                 "data_type": "boolean",
                 "analysis_basis": "frequencia_deteccoes",
+                "temporal_info": temporal_info,
                 "activity": result
             }), 200
 
         if not readings:
             return jsonify({
+                "scenario": scenario_config["scenario"]["id"],
                 "sensor_id": sensor_id,
                 "metric": metric_name,
                 "status": "dados_insuficientes",
-                "count": 0
+                "count": 0,
+                "temporal_info": temporal_info
             })
 
         measurement_type = metric["measurement_type"]
@@ -452,11 +552,30 @@ def generic_analysis():
 
         current_value = float(readings[-1]["value"])
 
-        limits = evaluate_limits(
-            current_value,
-            metric["alerts"],
-            metric["unit"]
-        )
+        # Selecionar o valor adequado para avaliar os limites
+        if measurement_type == "acumulado":
+            limit_value = values[-1] if values else None
+            limits_basis = "incremento_por_intervalo"
+        else:
+            limit_value = current_value
+            limits_basis = "valor_instantaneo"
+
+        if limit_value is None:
+            limits = {
+                "status": "dados_insuficientes",
+                "message": "Não existe um incremento válido para avaliar os limites.",
+                "minimum": metric["alerts"].get("min"),
+                "maximum": metric["alerts"].get("max")
+            }
+        else:
+            limits = evaluate_limits(
+                limit_value,
+                metric["alerts"],
+                metric["unit"]
+            )
+
+        limits["basis"] = limits_basis
+        limits["evaluated_value"] = limit_value
 
         return jsonify({
             "scenario": scenario_config["scenario"]["id"],
@@ -466,6 +585,7 @@ def generic_analysis():
             "unit": metric["unit"],
             "measurement_type": measurement_type,
             "count": len(readings),
+            "temporal_info": temporal_info,
             "current_value": current_value,
             "analysis_value": values[-1] if values else None,
             "analysis_basis": (

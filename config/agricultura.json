@@ -147,6 +147,7 @@
   "data_sources": [
     {
       "id": "rest_exemplo",
+      "scenario": "agricultura",
       "enabled": true,
       "name": "Fonte REST Exemplo",
       "type": "rest",
@@ -162,6 +163,7 @@
     },
     {
       "id": "rest_humidade",
+      "scenario": "agricultura",
       "enabled": true,
       "name": "Humidade Exterior Open-Meteo",
       "type": "rest",

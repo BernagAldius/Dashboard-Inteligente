@@ -4,22 +4,61 @@
 # Cenários disponíveis: domotica, industrial, agricultura
 cenario=agricultura
 
-temperatura=true
-temperatura_min=10
-temperatura_max=30
+# Ativar ou desativar a geração de dados simulados
+# true = ativa | false = inativa
+simulacao_ativa=true
 
-humidade=true
-humidade_min=35
-humidade_max=75
+# AGRICULTURA
 
-luminosidade=true
-luminosidade_min=100
-luminosidade_max=800
+agricultura_temperatura=true
+agricultura_temperatura_min=10
+agricultura_temperatura_max=30
 
-movimento=false
+agricultura_humidade=true
+agricultura_humidade_min=35
+agricultura_humidade_max=75
+
+agricultura_luminosidade=true
+agricultura_luminosidade_min=100
+agricultura_luminosidade_max=800
+
+agricultura_movimento=false
+
+# DOMOTICA
+
+domotica_temperatura=true
+domotica_temperatura_min=10
+domotica_temperatura_max=30
+
+domotica_humidade=true
+domotica_humidade_min=35
+domotica_humidade_max=75
+
+domotica_luminosidade=true
+domotica_luminosidade_min=100
+domotica_luminosidade_max=800
+
+domotica_movimento=false
+
+# INDUSTRIAL
+
+industrial_temperatura=true
+industrial_temperatura_min=10
+industrial_temperatura_max=30
+
+industrial_humidade=true
+industrial_humidade_min=35
+industrial_humidade_max=75
+
+industrial_luminosidade=true
+industrial_luminosidade_min=100
+industrial_luminosidade_max=800
+
+industrial_movimento=false
 
 # NOVA MÉTRICA — AGRICULTURA
 metrica_humidade_solo=true
+metrica_humidade_solo_cenario=agricultura
 metrica_humidade_solo_nome=Humidade do Solo
 metrica_humidade_solo_unidade=%
 metrica_humidade_solo_tipo=instantaneo
@@ -29,11 +68,13 @@ metrica_humidade_solo_max=80
 metrica_humidade_solo_grafico=barra
 
 
+
 # ==========================================
 # FONTES DE DADOS REST
 # ==========================================
 
 fonte_rest_exemplo=true
+fonte_rest_exemplo_cenario=agricultura
 fonte_rest_exemplo_nome=Fonte REST Exemplo
 fonte_rest_exemplo_url=https://api.open-meteo.com/v1/forecast?latitude=38.57&longitude=-7.91&current=temperature_2m
 fonte_rest_exemplo_intervalo=300
@@ -46,6 +87,7 @@ fonte_rest_exemplo_max=40
 
 # SEGUNDA FONTE REST - HUMIDADE EXTERIOR
 fonte_rest_humidade=true
+fonte_rest_humidade_cenario=agricultura
 fonte_rest_humidade_nome=Humidade Exterior Open-Meteo
 fonte_rest_humidade_url=https://api.open-meteo.com/v1/forecast?latitude=38.57&longitude=-7.91&current=relative_humidity_2m
 fonte_rest_humidade_intervalo=360

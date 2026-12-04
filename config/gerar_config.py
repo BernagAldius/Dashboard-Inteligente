@@ -45,6 +45,7 @@ CAMPOS_METRICA = {
     "min",
     "max",
     "grafico",
+    "cenario",
 }
 
 
@@ -138,6 +139,17 @@ def validar_novas_metricas(configuracao):
 
         dados["ativo"] = dados["ativo"].lower() == "true"
 
+        cenario_metrica = dados.get("cenario", "").strip().lower()
+
+        if cenario_metrica not in CENARIOS_VALIDOS:
+            raise ValueError(
+                f"Métrica '{identificador}': "
+                "indique um cenário válido "
+                "(domotica, industrial ou agricultura)."
+            )
+
+        dados["cenario"] = cenario_metrica
+
         if dados["tipo"] not in {"instantaneo", "acumulado"}:
             raise ValueError(
                 f"Métrica '{identificador}': "
@@ -192,43 +204,27 @@ def validar_novas_metricas(configuracao):
     return novas_metricas
 
 def validar_configuracao(configuracao):
-    campos_obrigatorios = [
-        "cenario",
-        "temperatura",
-        "temperatura_min",
-        "temperatura_max",
-        "humidade",
-        "humidade_min",
-        "humidade_max",
-        "luminosidade",
-        "luminosidade_min",
-        "luminosidade_max",
-        "movimento",
-    ]
-
-    # Confirmar campos obrigatórios
-    for campo in campos_obrigatorios:
-        if campo not in configuracao or not configuracao[campo]:
-            raise ValueError(
-                f"O campo '{campo}' é obrigatório."
-            )
-
-    # Validar cenário
-    if configuracao["cenario"] not in CENARIOS_VALIDOS:
+    if configuracao.get("cenario") not in CENARIOS_VALIDOS:
         raise ValueError(
             "Cenário inválido. Utilize: domotica, industrial ou agricultura."
         )
 
-    # Validar true / false
-    campos_booleanos = [
-        "temperatura",
-        "humidade",
-        "luminosidade",
-        "movimento",
-    ]
+    configuracao.setdefault("simulacao_ativa", "true")
 
+    campos_booleanos = ["simulacao_ativa"]
+
+    for cenario in sorted(CENARIOS_VALIDOS):
+        for metrica in [
+            "temperatura",
+            "humidade",
+            "luminosidade",
+            "movimento"
+        ]:
+            campos_booleanos.append(f"{cenario}_{metrica}")
+
+    # Validar campos booleanos
     for campo in campos_booleanos:
-        valor = configuracao[campo].lower()
+        valor = configuracao.get(campo, "").lower()
 
         if valor not in {"true", "false"}:
             raise ValueError(
@@ -237,35 +233,65 @@ def validar_configuracao(configuracao):
 
         configuracao[campo] = valor == "true"
 
-    # Validar limites numéricos
-    metricas = [
-        "temperatura",
-        "humidade",
-        "luminosidade",
-    ]
+    # Validar limites de cada cenário
+    for cenario in sorted(CENARIOS_VALIDOS):
+        for metrica in [
+            "temperatura",
+            "humidade",
+            "luminosidade"
+        ]:
+            campo_min = f"{cenario}_{metrica}_min"
+            campo_max = f"{cenario}_{metrica}_max"
 
-    for metrica in metricas:
-        campo_min = f"{metrica}_min"
-        campo_max = f"{metrica}_max"
+            try:
+                minimo = float(configuracao[campo_min])
+                maximo = float(configuracao[campo_max])
+            except (KeyError, ValueError):
+                raise ValueError(
+                    f"Limites inválidos para '{cenario}_{metrica}'."
+                )
 
-        try:
-            minimo = float(configuracao[campo_min])
-            maximo = float(configuracao[campo_max])
-        except ValueError:
-            raise ValueError(
-                f"Os limites de '{metrica}' devem ser números."
-            )
+            if not float("-inf") < minimo < maximo < float("inf"):
+                raise ValueError(
+                    f"Limites inválidos para '{cenario}_{metrica}': "
+                    "o mínimo deve ser inferior ao máximo."
+                )
 
-        if minimo >= maximo:
-            raise ValueError(
-                f"Em '{metrica}', o limite mínimo deve ser inferior ao máximo."
-            )
-
-        configuracao[campo_min] = minimo
-        configuracao[campo_max] = maximo
+            configuracao[campo_min] = minimo
+            configuracao[campo_max] = maximo
 
     print("Configuração validada com sucesso.")
     print(f"Cenário selecionado: {configuracao['cenario']}")
+
+def remover_metricas_de_outros_cenarios(dados, novas_metricas, cenario):
+    for identificador, definicao in novas_metricas.items():
+
+        if definicao["cenario"] == cenario:
+            continue
+
+        for zona in dados["zones"]:
+            for sensor in zona["sensors"]:
+
+                if sensor["id"] != definicao["sensor"]:
+                    continue
+
+                sensor["metrics"] = [
+                    metrica
+                    for metrica in sensor["metrics"]
+                    if metrica["field"] != identificador
+                ]
+
+            zona["sensors"] = [
+                sensor
+                for sensor in zona["sensors"]
+                if not (
+                    sensor["id"] == definicao["sensor"]
+                    and sensor.get("type") == "personalizado"
+                    and not sensor["metrics"]
+                )
+            ]
+
+        dados["dashboard"]["charts"].pop(identificador, None)
 
 def aplicar_novas_metricas(dados, novas_metricas):
     for identificador, definicao in novas_metricas.items():
@@ -331,7 +357,7 @@ def validar_fontes_rest(configuracao):
     campos = {
         "nome", "url", "intervalo", "sensor",
         "metrica", "campo_json", "unidade",
-        "min", "max"
+        "min", "max", "cenario"
     }
     fontes = {}
 
@@ -369,6 +395,15 @@ def validar_fontes_rest(configuracao):
         if dados["ativo"].lower() not in {"true", "false"}:
             raise ValueError(
                 f"Fonte '{identificador}': ativo deve ser true ou false"
+            )
+
+        cenario_fonte = dados["cenario"].strip().lower()
+
+        if cenario_fonte not in CENARIOS_VALIDOS:
+            raise ValueError(
+                f"Fonte '{identificador}': "
+                "indique um cenário válido "
+                "(domotica, industrial ou agricultura)."
             )
 
         try:
@@ -442,6 +477,7 @@ def validar_fontes_rest(configuracao):
 
         resultado.append({
             "id": identificador,
+            "scenario": cenario_fonte,
             "enabled": dados["ativo"].lower() == "true",
             "name": dados["nome"],
             "type": "rest",
@@ -518,8 +554,10 @@ def aplicar_fontes_rest(dados, fontes_rest):
         print(f"Sensor REST '{sensor_id}' / métrica '{campo}' configurado.")
 
 
-def atualizar_json(configuracao):
-    cenario = configuracao["cenario"]
+def atualizar_json(configuracao, cenario=None):
+    if cenario is None:
+        cenario = configuracao["cenario"]
+
     json_file = CONFIG_DIR / f"{cenario}.json"
 
     if not json_file.exists():
@@ -531,29 +569,59 @@ def atualizar_json(configuracao):
     with json_file.open("r", encoding="utf-8") as ficheiro:
         dados = json.load(ficheiro)
 
-    # Atualizar visibilidade dos gráficos
-    dados["dashboard"]["charts"]["temperatura"] = configuracao["temperatura"]
-    dados["dashboard"]["charts"]["humidade"] = configuracao["humidade"]
-    dados["dashboard"]["charts"]["luminosidade"] = configuracao["luminosidade"]
-    dados["dashboard"]["charts"]["movimento"] = configuracao["movimento"]
+    # Atualizar visibilidade dos gráficos por cenário
+    for campo in [
+        "temperatura",
+        "humidade",
+        "luminosidade",
+        "movimento"
+    ]:
+        dados["dashboard"]["charts"][campo] = (
+            configuracao[f"{cenario}_{campo}"]
+        )
 
-    # Procurar métricas e atualizar os respetivos limites
+    # Atualizar os limites das métricas comuns por cenário
     for zona in dados["zones"]:
         for sensor in zona["sensors"]:
             for metrica in sensor["metrics"]:
                 campo = metrica["field"]
 
-                if campo in {"temperatura", "humidade", "luminosidade"}:
-                    metrica["alerts"]["min"] = configuracao[f"{campo}_min"]
-                    metrica["alerts"]["max"] = configuracao[f"{campo}_max"]
-
-     # Aplicar novas métricas definidas no TXT
+                if campo in {
+                    "temperatura",
+                    "humidade",
+                    "luminosidade"
+                }:
+                    metrica["alerts"]["min"] = (
+                        configuracao[f"{cenario}_{campo}_min"]
+                    )
+                    metrica["alerts"]["max"] = (
+                        configuracao[f"{cenario}_{campo}_max"]
+                    )
+    # Validar todas as métricas personalizadas
     novas_metricas = validar_novas_metricas(configuracao)
-    aplicar_novas_metricas(dados, novas_metricas)
 
-    # Configurar fontes externas REST
+    remover_metricas_de_outros_cenarios(
+        dados, novas_metricas, cenario
+    )
+
+    # Selecionar apenas as métricas pertencentes ao cenário
+    metricas_cenario = {
+        identificador: definicao
+        for identificador, definicao in novas_metricas.items()
+        if definicao["cenario"] == cenario
+    }
+
+    aplicar_novas_metricas(dados, metricas_cenario)
+
+    # Configurar fontes externas REST por cenário
     fontes_anteriores = dados.get("data_sources", [])
-    dados["data_sources"] = validar_fontes_rest(configuracao)
+    fontes_rest = validar_fontes_rest(configuracao)
+
+    dados["data_sources"] = [
+        fonte
+        for fonte in fontes_rest
+        if fonte["scenario"] == cenario
+    ]
 
     # Remover sensores anteriormente geridos pelas fontes REST
     ids_rest_anteriores = {
@@ -607,6 +675,7 @@ def atualizar_cenario_ativo(configuracao):
         dados = json.load(ficheiro)
 
     dados["activeScenario"] = configuracao["cenario"]
+    dados["simulationEnabled"] = configuracao["simulacao_ativa"]
 
     guardar_json_seguro(active_file, dados)
 
@@ -619,7 +688,19 @@ if __name__ == "__main__":
         config = ler_configuracao()
         validar_configuracao(config)
 
+        # Validar todas as definições antes de alterar os ficheiros
+        validar_novas_metricas(config)
+        validar_fontes_rest(config)
+
+        # Sincronizar os cenários inativos
+        for cenario in sorted(CENARIOS_VALIDOS):
+            if cenario != config["cenario"]:
+                atualizar_json(config, cenario)
+
+        # Atualizar o cenário selecionado
         json_file, dados = atualizar_json(config)
+
+        # Atualizar o cenário ativo
         atualizar_cenario_ativo(config)
 
         print("\nPré-visualização da configuração:")
